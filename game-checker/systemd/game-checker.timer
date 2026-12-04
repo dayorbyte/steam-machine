@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily check for new games' platforms (IGDB) and lengths (HLTB)
+
+[Timer]
+OnCalendar=*-*-* 08:15:00
+RandomizedDelaySec=10m
+Persistent=true
+Unit=game-checker.service
+
+[Install]
+WantedBy=timers.target

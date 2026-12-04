@@ -189,6 +189,35 @@ PROTON_FORCE_LARGE_ADDRESS_AWARE=1 WINEDLLOVERRIDES="d3d9=n,b" SDL_GAMECONTROLLE
   rm -rf ~/.config/tv-checker
   ```
 
+### Game Platform & Length Checker (`game-checker` — IGDB + HLTB -> Notion `Games`)
+- **Purpose:** Zero-dependency Python script that enriches the Notion **🎮 Games** database (`42688ff3-d67f-423c-91ce-53999ffb4da1`, data source `481f1d6f-a5b4-4192-b170-0534d812a8bd`) with all playable platforms (via IGDB API v4) and **Main + Extras** completion hours (via our own stdlib HowLongToBeat client, with no IGDB length fallback).
+- **Behavior:**
+  - Processes active rows (`Status` not `Done` or `Abandoned`; pass `--include-finished` to include all rows).
+  - **Platforms (IGDB):** Maps IGDB platform IDs to `Web`, `iOS`, `Mac`, `PS5` (PS5 + PS4), `Switch` (Switch 2 + Switch 1), and `PC` (Windows + Linux), unioning with existing Notion platforms and storing `IGDB ID` on high-confidence matches (`--resolve` for ambiguous titles, `--strict-platforms` to disable backcompat).
+  - **Length (HLTB):** Queries HLTB politely (`2s` delay) only when `Length` is empty and `Own != Not Out`, rounding `Main + Extras` (`comp_plus`) to the nearest `0.5` hour.
+  - **Error log:** Appends structured JSONL records for any IGDB, HLTB (e.g., `http_403`, `endpoint_discovery_failed`, `no_match`, `missing_main_plus_extras`), or Notion failures to `/home/deck/.local/state/game-checker/errors.jsonl` for periodic agent review.
+- **Repo files:**
+  - `/home/deck/steam-machine/game-checker/check_games.py`
+  - `/home/deck/steam-machine/game-checker/systemd/game-checker.service`
+  - `/home/deck/steam-machine/game-checker/systemd/game-checker.timer` (daily at `08:15` local time, `Persistent=true`, `RandomizedDelaySec=10m`)
+  - `/home/deck/steam-machine/game-checker/install.sh` and `config.env.example`
+- **Local secrets & state (Steam Machine only, outside git):**
+  - `/home/deck/.config/game-checker/env` (`chmod 600`) containing `NOTION_TOKEN`, `IGDB_CLIENT_ID`, and `IGDB_CLIENT_SECRET`.
+  - `/home/deck/.local/state/game-checker/errors.jsonl` (structured error log).
+- **Install / day-to-day commands (on Steam Machine after `git pull`):**
+  - Dry run: `python3 ~/steam-machine/game-checker/check_games.py --dry-run`
+  - Resolve ambiguous IDs: `python3 ~/steam-machine/game-checker/check_games.py --resolve`
+  - Enable timer: `bash ~/steam-machine/game-checker/install.sh`
+  - Check status/logs: `systemctl --user list-timers game-checker.timer` / `tail -n 20 ~/.local/state/game-checker/errors.jsonl`
+- **Revert / Uninstall:**
+  ```bash
+  systemctl --user disable --now game-checker.timer
+  rm -f ~/.config/systemd/user/game-checker.service ~/.config/systemd/user/game-checker.timer
+  systemctl --user daemon-reload
+  rm -rf ~/.config/game-checker ~/.local/state/game-checker
+  ```
+
+
 
 
 
