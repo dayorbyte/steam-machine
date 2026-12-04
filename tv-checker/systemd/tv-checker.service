@@ -1,0 +1,11 @@
+[Unit]
+Description=Check TMDB for upcoming TV show premiere dates and update Notion
+Documentation=file://%h/steam-machine/tv-checker/README.md
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/tv-checker/env
+ExecStart=/usr/bin/python3 %h/steam-machine/tv-checker/check_shows.py
+# Keep the service isolated to read-only repo + user config
+NoNewPrivileges=true
+PrivateTmp=true

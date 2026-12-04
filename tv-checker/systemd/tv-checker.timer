@@ -1,0 +1,15 @@
+[Unit]
+Description=Daily check for TV show premiere dates in Notion
+
+[Timer]
+# Run once a day at 08:00 local time. Individual TBD shows only re-check
+# every RECHECK_DAYS (7 days), while daily runs ensure newly added shows
+# get backfilled promptly and shows premiering today pop into the queue
+# the same morning.
+OnCalendar=*-*-* 08:00:00
+RandomizedDelaySec=10m
+Persistent=true
+Unit=tv-checker.service
+
+[Install]
+WantedBy=timers.target

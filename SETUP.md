@@ -156,5 +156,39 @@ PROTON_FORCE_LARGE_ADDRESS_AWARE=1 WINEDLLOVERRIDES="d3d9=n,b" SDL_GAMECONTROLLE
   - `automations.yaml`: Added `trmnl_push_rooms_to_gist` (`time_pattern` every `"/5"` minutes, `mode: single`, calling `rest_command.push_rooms_to_gist`)
 - **Revert:** Remove `trmnl_gist_url`/`trmnl_gist_auth` from `secrets.yaml`, remove the `rest_command:` block from `configuration.yaml`, remove `trmnl_push_rooms_to_gist` from `automations.yaml`, and restart Home Assistant (`systemctl --user restart homeassistant.service`).
 
+---
+
+## Scheduled Scripts & Automations
+
+### TV Premiere Checker (`tv-checker` — TMDB -> Notion `Shows`)
+- **Purpose:** Deterministic, zero-dependency Python script (no LLM / no prompt-injection surface) that checks TMDB for concrete TV season premiere dates and updates the Notion **📺 Shows** database (`d06e70c3-a03b-4dee-82ef-57e74c6f719c`, data source `4ab33028-9830-4b46-b559-1f07f8fd7709`).
+- **Behavior:**
+  - Queries rows with `Status` in `Not Out` or `Awaiting`.
+  - Treats any unset `Next Check Date` as due today (for initial backfill and newly added shows).
+  - Resolves and saves `TMDB ID` (added as a `number` property on the Notion database) for high-confidence matches; use `--resolve` to interactively link shorthand/ambiguous titles.
+  - When a target season has a concrete premiere date `<= today`, sets `Premiere Date`, clears `Status` (`Not Out`/`Awaiting` -> empty so it pops into the `With Jenny`/`Solo` queue), and clears `Next Check Date`.
+  - When a concrete premiere date is in the future, sets both `Premiere Date` and `Next Check Date` to that date.
+  - When no concrete date exists yet on TMDB, moves `Next Check Date` forward by `RECHECK_DAYS` (default `7` days) so unreleased shows stay hidden until the next check.
+- **Repo files:**
+  - `/home/deck/steam-machine/tv-checker/check_shows.py`
+  - `/home/deck/steam-machine/tv-checker/systemd/tv-checker.service`
+  - `/home/deck/steam-machine/tv-checker/systemd/tv-checker.timer` (daily at `08:00` local time, `Persistent=true`, `RandomizedDelaySec=10m`; runs in both Gaming Mode and Desktop Mode via existing `loginctl enable-linger deck`)
+  - `/home/deck/steam-machine/tv-checker/install.sh` and `config.env.example`
+- **Local secrets (Steam Machine only, outside git):**
+  - `/home/deck/.config/tv-checker/env` (`chmod 600`) containing `NOTION_TOKEN` (Notion Internal Integration connected **only** to the `Shows` database) and `TMDB_TOKEN` (TMDB API Read Access Token or v3 API key).
+- **Install / day-to-day commands (on Steam Machine after `git pull`):**
+  - Dry run: `python3 ~/steam-machine/tv-checker/check_shows.py --dry-run`
+  - Resolve ambiguous IDs: `python3 ~/steam-machine/tv-checker/check_shows.py --resolve`
+  - Enable timer: `bash ~/steam-machine/tv-checker/install.sh`
+  - Check status/logs: `systemctl --user list-timers tv-checker.timer` / `journalctl --user -u tv-checker.service -n 50 --no-pager`
+- **Revert / Uninstall:**
+  ```bash
+  systemctl --user disable --now tv-checker.timer
+  rm -f ~/.config/systemd/user/tv-checker.service ~/.config/systemd/user/tv-checker.timer
+  systemctl --user daemon-reload
+  rm -rf ~/.config/tv-checker
+  ```
+
+
 
 
