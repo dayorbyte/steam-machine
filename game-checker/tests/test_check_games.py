@@ -28,6 +28,10 @@ class FakeIgdbClient:
         self.calls.append(("search_games", title))
         return list(self.search_results.get(title, []))[:limit]
 
+    def get_games_by_ids(self, igdb_ids: list[int] | tuple[int, ...]) -> dict[int, dict]:
+        self.calls.append(("get_games_by_ids", tuple(igdb_ids)))
+        return {int(i): self.games[int(i)] for i in igdb_ids if int(i) in self.games}
+
     def get_game(self, igdb_id: int) -> dict | None:
         self.calls.append(("get_game", igdb_id))
         return self.games.get(igdb_id)
@@ -57,7 +61,7 @@ def _make_row(
     own: str | None = "No",
     platforms: tuple[str, ...] = ("Switch",),
     length: float | None = None,
-    igdb_id: int | None = None,
+    igdb_ids: tuple[int, ...] = (),
 ) -> cg.GameRow:
     return cg.GameRow(
         page_id="page-abc",
@@ -67,7 +71,7 @@ def _make_row(
         own=own,
         platforms=platforms,
         length=length,
-        igdb_id=igdb_id,
+        igdb_ids=igdb_ids,
     )
 
 
@@ -107,6 +111,21 @@ class TestTitleAndPlatformHelpers(unittest.TestCase):
             cg.merge_platforms(("Mac",), ("PC", "PS5", "Mac")),
             ("Mac", "PS5", "PC"),
         )
+        self.assertEqual(
+            cg.merge_platforms(("Mac",), (), mark_error=True),
+            ("Mac", "Error"),
+        )
+        self.assertEqual(
+            cg.merge_platforms(("Mac", "Error"), ("PC",), clear_error=True),
+            ("Mac", "PC"),
+        )
+
+    def test_parse_igdb_ids_and_fallback_queries(self) -> None:
+        self.assertEqual(cg.parse_igdb_ids("89828, 206320, 89828"), (89828, 206320))
+        self.assertEqual(cg.parse_igdb_ids(""), ())
+        self.assertEqual(cg.parse_igdb_ids(119171), (119171,))
+        self.assertIn("Blake Manor", cg.build_fallback_search_queries("The S\u00e9ance of Blake Manor"))
+        self.assertIn("Kena", cg.build_fallback_search_queries("Kena (first in series)"))
 
     def test_seconds_to_half_hours(self) -> None:
         self.assertIsNone(cg.seconds_to_half_hours(0))
@@ -141,6 +160,56 @@ class TestIgdbAndHltbMatching(unittest.TestCase):
         assert chosen is not None
         self.assertEqual(chosen.igdb_id, 119171)
         self.assertEqual(chosen.mapped_platforms, ("Mac", "PS5", "PC"))
+
+    def test_repeated_word_title_does_not_false_match_single_word(self) -> None:
+        single_map = {
+            "id": 254820,
+            "name": "Map",
+            "slug": "map",
+            "category": 0,
+            "platforms": [6],
+            "total_rating_count": 5,
+        }
+        igdb = FakeIgdbClient(search_results={"Map Map": [single_map]})
+        ranked = cg.search_and_rank_igdb(igdb, "Map Map", ("PC",))
+        self.assertIsNone(cg.choose_confident_igdb_candidate(ranked))
+
+    def test_accent_normalized_title_matches_and_falls_back_to_ascii_query(self) -> None:
+        roki = {
+            "id": 120001,
+            "name": "R\u00f6ki",
+            "slug": "roki",
+            "category": 0,
+            "platforms": [6, 130],
+            "total_rating_count": 120,
+        }
+        seance = {
+            "id": 290001,
+            "name": "The Seance of Blake Manor",
+            "slug": "the-seance-of-blake-manor",
+            "category": 0,
+            "platforms": [6],
+            "total_rating_count": 50,
+        }
+        igdb = FakeIgdbClient(
+            search_results={
+                "Roki": [roki],
+                "The Seance of Blake Manor": [seance],
+            }
+        )
+        chosen_roki = cg.choose_confident_igdb_candidate(
+            cg.search_and_rank_igdb(igdb, "Roki", ("Switch",))
+        )
+        self.assertIsNotNone(chosen_roki)
+        assert chosen_roki is not None
+        self.assertEqual(chosen_roki.igdb_id, 120001)
+
+        chosen_seance = cg.choose_confident_igdb_candidate(
+            cg.search_and_rank_igdb(igdb, "The S\u00e9ance of Blake Manor", ("PC",))
+        )
+        self.assertIsNotNone(chosen_seance)
+        assert chosen_seance is not None
+        self.assertEqual(chosen_seance.igdb_id, 290001)
 
     def test_parse_hltb_search_response(self) -> None:
         payload = {
@@ -205,26 +274,61 @@ class TestPlanGameUpdate(unittest.TestCase):
                 ]
             }
         )
-        row = _make_row("Baldur's Gate 3", platforms=("Mac",), length=None, igdb_id=None)
+        row = _make_row("Baldur's Gate 3", platforms=("Mac",), length=None, igdb_ids=())
         plan = cg.plan_game_update(row, igdb=igdb, hltb=hltb, now_iso=self.now)
 
         self.assertEqual(plan.errors, ())
-        self.assertEqual(plan.properties_patch["IGDB ID"], {"number": 119171})
+        self.assertEqual(
+            plan.properties_patch["IGDB IDs"],
+            {"rich_text": [{"type": "text", "text": {"content": "119171"}}]},
+        )
         self.assertEqual(
             plan.properties_patch["Platform"],
             {"multi_select": [{"name": "Mac"}, {"name": "PS5"}, {"name": "PC"}]},
         )
         self.assertEqual(plan.properties_patch["Length"], {"number": 110})
 
+    def test_multiple_igdb_ids_union_platforms_and_clear_error_tag(self) -> None:
+        igdb = FakeIgdbClient(
+            games={
+                89828: {"id": 89828, "name": "Chrono Trigger", "platforms": [39]},  # iOS
+                206320: {"id": 206320, "name": "Chrono Trigger", "platforms": [6]},  # PC
+            }
+        )
+        row = _make_row(
+            "Chrono Trigger",
+            platforms=("iOS", "Error"),
+            length=27,
+            igdb_ids=(89828, 206320),
+        )
+        plan = cg.plan_game_update(
+            row, igdb=igdb, hltb=None, now_iso=self.now, refresh_platforms=True
+        )
+        self.assertEqual(plan.errors, ())
+        self.assertEqual(
+            plan.properties_patch["Platform"],
+            {"multi_select": [{"name": "iOS"}, {"name": "PC"}]},
+        )
+
+    def test_unmatched_game_adds_error_platform_tag(self) -> None:
+        igdb = FakeIgdbClient(search_results={"Lion Killer": []})
+        row = _make_row("Lion Killer", platforms=("Web",), length=5, igdb_ids=())
+        plan = cg.plan_game_update(row, igdb=igdb, hltb=None, now_iso=self.now)
+        self.assertEqual(len(plan.errors), 1)
+        self.assertEqual(
+            plan.properties_patch["Platform"],
+            {"multi_select": [{"name": "Web"}, {"name": "Error"}]},
+        )
+
     def test_skips_hltb_when_length_already_present_or_not_out(self) -> None:
         igdb = FakeIgdbClient(games={100: {"id": 100, "name": "Test", "platforms": [130]}})
         hltb = FakeHltbClient()
 
-        row_with_len = _make_row("Celeste", platforms=("Switch",), length=14.5, igdb_id=100)
+        row_with_len = _make_row("Celeste", platforms=("Switch",), length=14.5, igdb_ids=(100,))
         cg.plan_game_update(row_with_len, igdb=igdb, hltb=hltb, now_iso=self.now)
         self.assertEqual(hltb.calls, [])
 
-        row_not_out = _make_row("Beast of Reincarnation (Aug 4)", own="Not Out", platforms=("PS5",), length=None, igdb_id=100)
+        row_not_out = _make_row("Beast of Reincarnation (Aug 4)", own="Not Out", platforms=("PS5",), length=None, igdb_ids=(100,))
         cg.plan_game_update(row_not_out, igdb=igdb, hltb=hltb, now_iso=self.now)
         self.assertEqual(hltb.calls, [])
 
@@ -235,7 +339,7 @@ class TestPlanGameUpdate(unittest.TestCase):
         hltb = FakeHltbClient(
             error=cg.HltbError("http_403", "HowLongToBeat returned HTTP 403", fatal_for_run=True)
         )
-        row = _make_row("Baldur's Gate 3", platforms=("Mac",), length=None, igdb_id=119171)
+        row = _make_row("Baldur's Gate 3", platforms=("Mac",), length=None, igdb_ids=(119171,))
         plan = cg.plan_game_update(
             row, igdb=igdb, hltb=hltb, now_iso=self.now, refresh_platforms=True
         )
@@ -264,7 +368,7 @@ class TestPlanGameUpdate(unittest.TestCase):
                 ]
             }
         )
-        row = _make_row("Constance", platforms=("Switch",), length=None, igdb_id=999)
+        row = _make_row("Constance", platforms=("Switch",), length=None, igdb_ids=(999,))
         plan = cg.plan_game_update(row, igdb=None, hltb=hltb, now_iso=self.now)
         self.assertNotIn("Length", plan.properties_patch)
         self.assertEqual(len(plan.errors), 1)
@@ -307,7 +411,7 @@ class TestErrorLoggerAndNotionParser(unittest.TestCase):
                 "Own": {"select": {"name": "No"}},
                 "Platform": {"multi_select": [{"name": "Mac"}]},
                 "Length": {"number": 110},
-                "IGDB ID": {"number": 119171},
+                "IGDB IDs": {"rich_text": [{"plain_text": "89828, 206320"}]},
                 "Notes": {"rich_text": []},
             },
         }
@@ -317,7 +421,7 @@ class TestErrorLoggerAndNotionParser(unittest.TestCase):
         self.assertEqual(row.own, "No")
         self.assertEqual(row.platforms, ("Mac",))
         self.assertEqual(row.length, 110.0)
-        self.assertEqual(row.igdb_id, 119171)
+        self.assertEqual(row.igdb_ids, (89828, 206320))
 
 
 if __name__ == "__main__":

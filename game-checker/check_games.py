@@ -30,8 +30,10 @@ What it does:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import dataclass, field
 import datetime as dt
+import http.cookiejar
 import json
 import os
 from pathlib import Path
@@ -39,6 +41,7 @@ import re
 import sys
 import time
 from typing import Any
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -63,6 +66,8 @@ IGDB_MIN_INTERVAL_SECONDS = 0.28  # <= 4 req/s
 
 FINISHED_STATUSES = ("Done", "Abandoned")
 NOTION_PLATFORM_ORDER = ("Web", "iOS", "Mac", "PS5", "Switch", "PC")
+ERROR_PLATFORM = "Error"
+STOPWORDS_FOR_FALLBACK = {"the", "a", "an", "of", "in", "on", "at", "to", "for", "and"}
 
 # IGDB platform ID -> Notion Platform option name
 IGDB_PLATFORM_MAP_STRICT: dict[int, str] = {
@@ -113,7 +118,7 @@ class GameRow:
     own: str | None
     platforms: tuple[str, ...]
     length: float | None
-    igdb_id: int | None
+    igdb_ids: tuple[int, ...]
     notes: str = ""
 
 
@@ -224,13 +229,29 @@ def clean_game_title(raw_name: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def strip_accents(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+
+
 def normalize_title_for_match(text: str) -> str:
-    cleaned = normalize_quotes(text).lower()
+    cleaned = strip_accents(normalize_quotes(text)).lower()
     cleaned = cleaned.replace("&", " and ")
     cleaned = re.sub(r"['`]", "", cleaned)
     cleaned = re.sub(r"[^a-z0-9+]+", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
+
+
+def _multiset_word_overlap(a: str, b: str) -> float:
+    """Multiset word overlap so repeated words like 'map map' don't match 'map'."""
+    a_words = Counter(a.split())
+    b_words = Counter(b.split())
+    if not a_words or not b_words:
+        return 0.0
+    inter = sum((a_words & b_words).values())
+    denom = max(sum(a_words.values()), sum(b_words.values()))
+    return inter / denom
 
 
 def strip_leading_article(normalized: str) -> str:
@@ -253,14 +274,50 @@ def map_igdb_platforms(platform_ids: list[int] | tuple[int, ...], *, include_bac
     return tuple(p for p in NOTION_PLATFORM_ORDER if p in found)
 
 
-def merge_platforms(existing: tuple[str, ...], discovered: tuple[str, ...]) -> tuple[str, ...]:
+def parse_igdb_ids(raw: str | int | float | None) -> tuple[int, ...]:
+    """Parse one or more comma/whitespace-separated IGDB IDs."""
+    if raw is None:
+        return ()
+    if isinstance(raw, (int, float)):
+        val = int(raw)
+        return (val,) if val > 0 else ()
+    ids: list[int] = []
+    for token in re.findall(r"\d+", str(raw)):
+        val = int(token)
+        if val > 0 and val not in ids:
+            ids.append(val)
+    return tuple(ids)
+
+
+def format_igdb_ids(ids: tuple[int, ...]) -> str:
+    return ", ".join(str(i) for i in ids)
+
+
+def _igdb_ids_prop(ids: tuple[int, ...]) -> dict[str, Any]:
+    if not ids:
+        return {"rich_text": []}
+    return {"rich_text": [{"type": "text", "text": {"content": format_igdb_ids(ids)}}]}
+
+
+def merge_platforms(
+    existing: tuple[str, ...],
+    discovered: tuple[str, ...],
+    *,
+    mark_error: bool = False,
+    clear_error: bool = False,
+) -> tuple[str, ...]:
     """Union existing and discovered platforms in stable Notion display order."""
     combined = set(existing) | set(discovered)
+    if clear_error:
+        combined.discard(ERROR_PLATFORM)
+    if mark_error:
+        combined.add(ERROR_PLATFORM)
     ordered = [p for p in NOTION_PLATFORM_ORDER if p in combined]
-    # Preserve any unexpected custom platform labels that might exist in Notion
     for p in existing:
-        if p not in ordered:
+        if p not in ordered and p != ERROR_PLATFORM:
             ordered.append(p)
+    if ERROR_PLATFORM in combined:
+        ordered.append(ERROR_PLATFORM)
     return tuple(ordered)
 
 
@@ -385,8 +442,12 @@ def parse_notion_game_page(page: dict[str, Any]) -> GameRow:
     raw_length = props.get("Length", {}).get("number")
     length = float(raw_length) if isinstance(raw_length, (int, float)) else None
 
-    raw_igdb = props.get("IGDB ID", {}).get("number")
-    igdb_id = int(raw_igdb) if isinstance(raw_igdb, (int, float)) else None
+    igdb_ids_items = props.get("IGDB IDs", {}).get("rich_text", [])
+    igdb_ids_text = "".join(item.get("plain_text", "") for item in igdb_ids_items).strip()
+    igdb_ids = parse_igdb_ids(igdb_ids_text)
+    if not igdb_ids:
+        raw_legacy_igdb = props.get("IGDB ID", {}).get("number")
+        igdb_ids = parse_igdb_ids(raw_legacy_igdb)
 
     notes_items = props.get("Notes", {}).get("rich_text", [])
     notes = "".join(item.get("plain_text", "") for item in notes_items).strip()
@@ -399,7 +460,7 @@ def parse_notion_game_page(page: dict[str, Any]) -> GameRow:
         own=own,
         platforms=platforms,
         length=length,
-        igdb_id=igdb_id,
+        igdb_ids=igdb_ids,
         notes=notes,
     )
 
@@ -459,25 +520,29 @@ class IgdbClient:
         data = json.loads(text) if text else []
         return list(data) if isinstance(data, list) else []
 
-    def get_game(self, igdb_id: int) -> dict[str, Any] | None:
-        if igdb_id not in self._game_cache:
+    def get_games_by_ids(self, igdb_ids: list[int] | tuple[int, ...]) -> dict[int, dict[str, Any]]:
+        missing = [int(i) for i in igdb_ids if int(i) not in self._game_cache]
+        if missing:
+            id_list = ",".join(str(i) for i in sorted(set(missing)))
             query = (
                 "fields id,name,slug,category,game_type,platforms,first_release_date,"
-                "total_rating_count,rating_count; "
-                f"where id = {int(igdb_id)}; limit 1;"
+                "total_rating_count,rating_count,ports,remakes,remasters,expanded_games; "
+                f"where id = ({id_list}); limit {len(missing)};"
             )
-            results = self._query("games", query)
-            if not results:
-                return None
-            self._game_cache[igdb_id] = results[0]
-        return self._game_cache[igdb_id]
+            for item in self._query("games", query):
+                if isinstance(item.get("id"), int):
+                    self._game_cache[item["id"]] = item
+        return {int(i): self._game_cache[int(i)] for i in igdb_ids if int(i) in self._game_cache}
+
+    def get_game(self, igdb_id: int) -> dict[str, Any] | None:
+        return self.get_games_by_ids([igdb_id]).get(int(igdb_id))
 
     def search_games(self, title: str, limit: int = 10) -> list[dict[str, Any]]:
         escaped = title.replace("\\", "\\\\").replace('"', '\\"')
         query = (
             f'search "{escaped}"; '
             "fields id,name,slug,category,game_type,platforms,first_release_date,"
-            "total_rating_count,rating_count; "
+            "total_rating_count,rating_count,ports,remakes,remasters,expanded_games; "
             f"limit {int(limit)};"
         )
         results = self._query("games", query)
@@ -533,13 +598,10 @@ def score_igdb_candidate(
         score += 56.0
         reasons.append("exact-title-no-article")
     else:
-        q_words = set(q_no_art.split())
-        c_words = set(c_no_art.split())
-        if q_words and c_words:
-            overlap = len(q_words & c_words) / max(len(q_words), len(c_words))
-            score += overlap * 42.0
-            if overlap > 0:
-                reasons.append(f"word-overlap={overlap:.2f}")
+        overlap = _multiset_word_overlap(q_no_art, c_no_art)
+        score += overlap * 42.0
+        if overlap > 0:
+            reasons.append(f"word-overlap={overlap:.2f}")
 
     if existing_platforms and mapped:
         overlap_plats = set(existing_platforms) & set(mapped)
@@ -547,10 +609,11 @@ def score_igdb_candidate(
             score += 20.0
             reasons.append(f"platform-overlap({','.join(sorted(overlap_plats))})")
 
-    if category_int in PREFERRED_IGDB_CATEGORIES or category_int is None:
-        score += 8.0
-        if category_int == 0:
-            reasons.append("main-game")
+    if category_int == 0:
+        score += 14.0
+        reasons.append("main-game")
+    elif category_int in PREFERRED_IGDB_CATEGORIES or category_int is None:
+        score += 6.0
     elif category_int in NON_MAIN_IGDB_CATEGORIES:
         score -= 18.0
         reasons.append(f"non-main-category({category_int})")
@@ -572,6 +635,40 @@ def score_igdb_candidate(
     )
 
 
+def build_fallback_search_queries(clean_title: str) -> list[str]:
+    """Generate fallback IGDB queries when the literal title returns 0 results.
+
+    Handles IGDB's search tokenizer quirks (e.g. accented words like 'Séance'
+    returning 0 results even when ASCII-folded) and generic trailing parentheticals
+    like 'Kena (first in series)'.
+    """
+    queries: list[str] = [clean_title]
+
+    # Strip any remaining parentheticals such as "(first in series)"
+    no_parens = re.sub(r"\s*\([^()]*\)\s*", " ", clean_title).strip()
+    no_parens = re.sub(r"\s+", " ", no_parens)
+    if no_parens and no_parens not in queries:
+        queries.append(no_parens)
+
+    # Drop words containing diacritics (IGDB's search often fails on words like "Séance")
+    words = no_parens.split()
+    if any(strip_accents(w) != w for w in words):
+        kept = [
+            w
+            for w in words
+            if strip_accents(w) == w and w.lower() not in STOPWORDS_FOR_FALLBACK
+        ]
+        if kept:
+            dropped = " ".join(kept)
+            if dropped not in queries:
+                queries.append(dropped)
+        ascii_full = strip_accents(no_parens)
+        if ascii_full and ascii_full not in queries:
+            queries.append(ascii_full)
+
+    return queries
+
+
 def search_and_rank_igdb(
     igdb: IgdbClient,
     clean_title: str,
@@ -580,11 +677,16 @@ def search_and_rank_igdb(
     include_backcompat: bool = True,
     limit: int = 5,
 ) -> list[IgdbCandidate]:
-    raw = igdb.search_games(clean_title, limit=max(limit * 2, 10))
+    raw: list[dict[str, Any]] = []
+    for query in build_fallback_search_queries(clean_title):
+        raw = igdb.search_games(query, limit=max(limit * 2, 10))
+        if raw:
+            break
+    real_platforms = tuple(p for p in existing_platforms if p != ERROR_PLATFORM)
     candidates = [
         score_igdb_candidate(
             clean_title,
-            existing_platforms,
+            real_platforms,
             game,
             include_backcompat=include_backcompat,
         )
@@ -622,6 +724,31 @@ class HltbClient:
         self._initialized = False
         self._fatal_error: HltbError | None = None
         self._last_call_ts: float = 0.0
+        self._cookie_jar = http.cookiejar.CookieJar()
+        self._opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self._cookie_jar)
+        )
+
+    def _open_request(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body_bytes: bytes | None = None,
+    ) -> tuple[int, str]:
+        req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
+        try:
+            with self._opener.open(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+                return resp.status, resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            raise ApiError(f"{method} {url} -> HTTP {exc.code}: {err_body[:400]}") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise ApiError(f"{method} {url} failed: {exc}") from exc
 
     def _base_headers(self) -> dict[str, str]:
         return {
@@ -638,35 +765,40 @@ class HltbClient:
         if wait > 0:
             time.sleep(wait)
 
-    def _discover_endpoint(self) -> tuple[str, dict[str, str]]:
-        # Strategy 1: HLTB's /api/finder/init?t=<ms> token handshake
+    def _try_init_handshake(self, init_path: str) -> dict[str, str] | None:
+        init_url = f"{HLTB_BASE_URL}{init_path}?t={int(time.time() * 1000)}"
         try:
-            init_url = f"{HLTB_BASE_URL}/api/finder/init?t={int(time.time() * 1000)}"
-            _, init_text = _http_request("GET", init_url, self._base_headers(), retries=1)
+            _, init_text = self._open_request("GET", init_url, self._base_headers())
             init_data = json.loads(init_text)
-            token = init_data.get("token")
-            if token:
-                extra: dict[str, str] = {"x-auth-token": str(token)}
-                hp_key = init_data.get("hpKey")
-                hp_val = init_data.get("hpVal")
-                if hp_key and hp_val:
-                    extra["x-hp-key"] = str(hp_key)
-                    extra["x-hp-val"] = str(hp_val)
-                return f"{HLTB_BASE_URL}/api/finder", extra
-        except ApiError as exc:
-            if "HTTP 403" in str(exc):
-                raise HltbError(
-                    "http_403",
-                    f"HowLongToBeat returned HTTP 403 during init ({exc})",
-                    fatal_for_run=True,
-                ) from exc
-        except (ValueError, KeyError):
-            pass
+        except (ApiError, ValueError):
+            return None
+        if not isinstance(init_data, dict):
+            return None
+        token = init_data.get("token")
+        if not token:
+            return None
+        extra: dict[str, str] = {"x-auth-token": str(token)}
+        hp_key = init_data.get("hpKey")
+        hp_val = init_data.get("hpVal")
+        if hp_key and hp_val:
+            extra["x-hp-key"] = str(hp_key)
+            extra["x-hp-val"] = str(hp_val)
+        return extra
 
-        # Strategy 2: Parse homepage HTML for _app-*.js bundle and extract /api/<route>/<hash>
+    def _discover_endpoint(self) -> tuple[str, dict[str, str]]:
+        # Strategy 1: Try known HLTB /init token handshakes (populates cookies + x-auth-token)
+        for init_path, search_path in (
+            ("/api/search/init", "/api/search/site"),
+            ("/api/finder/init", "/api/finder"),
+        ):
+            extra = self._try_init_handshake(init_path)
+            if extra is not None:
+                return f"{HLTB_BASE_URL}{search_path}", extra
+
+        # Strategy 2: Parse homepage HTML for _app-*.js bundle and extract /api/<route>
         try:
             html_headers = {**self._base_headers(), "Accept": "text/html,application/xhtml+xml"}
-            _, html = _http_request("GET", f"{HLTB_BASE_URL}/", html_headers, retries=1)
+            _, html = self._open_request("GET", f"{HLTB_BASE_URL}/", html_headers)
         except ApiError as exc:
             err_type = "http_403" if "HTTP 403" in str(exc) else "endpoint_discovery_failed"
             raise HltbError(
@@ -681,8 +813,8 @@ class HltbClient:
 
         for script_path in script_paths:
             try:
-                _, js_text = _http_request(
-                    "GET", f"{HLTB_BASE_URL}{script_path}", self._base_headers(), retries=1
+                _, js_text = self._open_request(
+                    "GET", f"{HLTB_BASE_URL}{script_path}", self._base_headers()
                 )
             except ApiError:
                 continue
@@ -691,7 +823,10 @@ class HltbClient:
                 js_text,
             )
             if route_match:
-                return f"{HLTB_BASE_URL}{route_match.group(1)}", {}
+                route = route_match.group(1)
+                prefix = "/".join(route.split("/")[:3])
+                extra = self._try_init_handshake(f"{prefix}/init") or {}
+                return f"{HLTB_BASE_URL}{route}", extra
 
         raise HltbError(
             "endpoint_discovery_failed",
@@ -748,12 +883,11 @@ class HltbClient:
             "Content-Type": "application/json",
         }
         try:
-            _, text = _http_request(
+            _, text = self._open_request(
                 "POST",
                 self._search_url,
                 headers,
                 json.dumps(payload).encode("utf-8"),
-                retries=2,
             )
             self._last_call_ts = time.monotonic()
         except ApiError as exc:
@@ -789,11 +923,7 @@ def _title_similarity(query: str, candidate: str) -> float:
     c_no_art = strip_leading_article(c_norm)
     if q_no_art == c_no_art:
         return 0.96
-    q_words = set(q_no_art.split())
-    c_words = set(c_no_art.split())
-    if not q_words or not c_words:
-        return 0.0
-    return round(len(q_words & c_words) / max(len(q_words), len(c_words)), 4)
+    return round(_multiset_word_overlap(q_no_art, c_no_art), 4)
 
 
 def parse_hltb_search_response(query: str, payload: dict[str, Any]) -> list[HltbResult]:
@@ -883,16 +1013,19 @@ def plan_game_update(
     errors: list[ErrorRecord] = []
     igdb_candidates: tuple[IgdbCandidate, ...] = ()
 
-    # --- 1. IGDB platforms ---
-    should_check_igdb = igdb is not None and (row.igdb_id is None or refresh_platforms)
+    # --- 1. IGDB platforms (supports 1 or more comma-separated IGDB IDs) ---
+    should_check_igdb = igdb is not None and (not row.igdb_ids or refresh_platforms)
     if should_check_igdb:
         assert igdb is not None
         try:
-            game_obj: dict[str, Any] | None = None
-            matched_id: int | None = row.igdb_id
-            if row.igdb_id is not None:
-                game_obj = igdb.get_game(row.igdb_id)
-                if game_obj is None:
+            matched_games: list[dict[str, Any]] = []
+            igdb_lookup_failed = False
+
+            if row.igdb_ids:
+                fetched = igdb.get_games_by_ids(row.igdb_ids)
+                missing_ids = [i for i in row.igdb_ids if i not in fetched]
+                if missing_ids:
+                    igdb_lookup_failed = True
                     errors.append(
                         ErrorRecord(
                             timestamp=now_iso,
@@ -901,9 +1034,10 @@ def plan_game_update(
                             game_name=row.name,
                             page_id=row.page_id,
                             notion_url=row.url,
-                            message=f"IGDB ID {row.igdb_id} returned no game",
+                            message=f"IGDB ID(s) {missing_ids} returned no game",
                         )
                     )
+                matched_games = [fetched[i] for i in row.igdb_ids if i in fetched]
             else:
                 ranked = search_and_rank_igdb(
                     igdb,
@@ -915,6 +1049,7 @@ def plan_game_update(
                 igdb_candidates = tuple(ranked)
                 chosen = choose_confident_igdb_candidate(ranked)
                 if chosen is None:
+                    igdb_lookup_failed = True
                     err_type = "ambiguous_match" if ranked else "no_match"
                     errors.append(
                         ErrorRecord(
@@ -926,7 +1061,7 @@ def plan_game_update(
                             notion_url=row.url,
                             message=(
                                 f"No confident IGDB match for '{clean_title}' "
-                                f"(run with --resolve or set IGDB ID)"
+                                f"(run --dump-candidates / --resolve or set IGDB IDs)"
                             ),
                             details={
                                 "candidates": [
@@ -943,23 +1078,42 @@ def plan_game_update(
                         )
                     )
                 else:
-                    matched_id = chosen.igdb_id
-                    game_obj = {
-                        "id": chosen.igdb_id,
-                        "name": chosen.name,
-                        "platforms": list(chosen.raw_platform_ids),
-                    }
-                    patch["IGDB ID"] = {"number": chosen.igdb_id}
-                    summary_parts.append(f"IGDB ID={chosen.igdb_id} ({chosen.name})")
+                    matched_games = [
+                        {
+                            "id": chosen.igdb_id,
+                            "name": chosen.name,
+                            "platforms": list(chosen.raw_platform_ids),
+                        }
+                    ]
+                    patch["IGDB IDs"] = _igdb_ids_prop((chosen.igdb_id,))
+                    summary_parts.append(f"IGDB IDs={chosen.igdb_id} ({chosen.name})")
 
-            if game_obj is not None:
-                raw_pids = [int(p) for p in (game_obj.get("platforms") or []) if isinstance(p, int)]
+            if igdb_lookup_failed and not matched_games:
+                merged = merge_platforms(row.platforms, (), mark_error=True)
+                if set(merged) != set(row.platforms):
+                    patch["Platform"] = {"multi_select": [{"name": p} for p in merged]}
+                    summary_parts.append(f"Platform +[{ERROR_PLATFORM}]")
+            elif matched_games:
+                raw_pids: list[int] = []
+                for g in matched_games:
+                    for p in g.get("platforms") or []:
+                        if isinstance(p, int) and p not in raw_pids:
+                            raw_pids.append(p)
                 discovered = map_igdb_platforms(raw_pids, include_backcompat=include_backcompat)
-                merged = merge_platforms(row.platforms, discovered)
+                merged = merge_platforms(
+                    row.platforms,
+                    discovered,
+                    mark_error=igdb_lookup_failed,
+                    clear_error=not igdb_lookup_failed,
+                )
                 if set(merged) != set(row.platforms):
                     added = [p for p in merged if p not in row.platforms]
+                    removed = [p for p in row.platforms if p not in merged]
                     patch["Platform"] = {"multi_select": [{"name": p} for p in merged]}
-                    summary_parts.append(f"Platform +[{', '.join(added)}]")
+                    if added:
+                        summary_parts.append(f"Platform +[{', '.join(added)}]")
+                    if removed:
+                        summary_parts.append(f"Platform -[{', '.join(removed)}]")
         except ApiError as exc:
             errors.append(
                 ErrorRecord(
@@ -1048,6 +1202,119 @@ def plan_game_update(
     )
 
 
+def run_dump_candidates(
+    igdb: IgdbClient,
+    rows: list[GameRow],
+    output_path: Path,
+    *,
+    include_backcompat: bool,
+    only_missing: bool = True,
+) -> int:
+    """Dump IGDB candidates (including linked ports/remakes/remasters) to JSON for AGY review."""
+    targets = [r for r in rows if (not r.igdb_ids if only_missing else True)]
+    entries: list[dict[str, Any]] = []
+    for row in targets:
+        clean = clean_game_title(row.name)
+        cands = search_and_rank_igdb(
+            igdb,
+            clean,
+            row.platforms,
+            include_backcompat=include_backcompat,
+            limit=5,
+        )
+        related_ids: list[int] = []
+        for c in cands[:3]:
+            raw = igdb._game_cache.get(c.igdb_id, {})
+            for rel_key in ("ports", "remakes", "remasters", "expanded_games"):
+                for rid in raw.get(rel_key) or []:
+                    if isinstance(rid, int) and rid not in related_ids:
+                        related_ids.append(rid)
+        related_map = igdb.get_games_by_ids(related_ids) if related_ids else {}
+
+        cand_list = []
+        for c in cands:
+            raw = igdb._game_cache.get(c.igdb_id, {})
+            rel_summaries = []
+            for rel_key in ("ports", "remakes", "remasters", "expanded_games"):
+                for rid in raw.get(rel_key) or []:
+                    if rid in related_map:
+                        rg = related_map[rid]
+                        rp = map_igdb_platforms(
+                            [int(p) for p in (rg.get("platforms") or []) if isinstance(p, int)],
+                            include_backcompat=include_backcompat,
+                        )
+                        if rp:
+                            rel_summaries.append(
+                                {
+                                    "relation": rel_key,
+                                    "igdb_id": rid,
+                                    "name": rg.get("name"),
+                                    "year": _igdb_release_year(rg),
+                                    "platforms": list(rp),
+                                }
+                            )
+            cand_list.append(
+                {
+                    "igdb_id": c.igdb_id,
+                    "name": c.name,
+                    "year": c.release_year,
+                    "category": c.category,
+                    "platforms": list(c.mapped_platforms),
+                    "rating_count": c.rating_count,
+                    "score": c.score,
+                    "reasons": list(c.reasons),
+                    "related_editions": rel_summaries,
+                }
+            )
+        entries.append(
+            {
+                "page_id": row.page_id,
+                "name": row.name,
+                "clean_title": clean,
+                "status": row.status,
+                "own": row.own,
+                "notes": row.notes,
+                "current_platforms": list(row.platforms),
+                "current_igdb_ids": list(row.igdb_ids),
+                "candidates": cand_list,
+            }
+        )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(entries, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"Wrote {len(entries)} game candidate record(s) to {output_path}")
+    return 0
+
+
+def run_apply_ids(
+    notion: NotionClient,
+    mapping_path: Path,
+    *,
+    dry_run: bool,
+) -> int:
+    """Apply a JSON mapping of {page_id: [igdb_id, ...]} into Notion IGDB IDs."""
+    raw = json.loads(mapping_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        print("Error: --apply-ids JSON must be an object mapping page_id -> [igdb_ids]", file=sys.stderr)
+        return 2
+    updated = 0
+    for page_id, id_val in raw.items():
+        if isinstance(id_val, list):
+            ids = tuple(int(x) for x in id_val if int(x) > 0)
+        else:
+            ids = parse_igdb_ids(id_val)
+        if not ids:
+            continue
+        if dry_run:
+            print(f"  [dry-run] Would set {page_id} IGDB IDs = {format_igdb_ids(ids)}")
+        else:
+            notion.update_page_properties(str(page_id), {"IGDB IDs": _igdb_ids_prop(ids)})
+            print(f"  Saved {page_id} IGDB IDs = {format_igdb_ids(ids)}")
+        updated += 1
+    print(f"Done. {'Would update' if dry_run else 'Updated'} {updated} page(s).")
+    return 0
+
+
 def run_interactive_resolve(
     notion: NotionClient,
     igdb: IgdbClient,
@@ -1056,12 +1323,12 @@ def run_interactive_resolve(
     include_backcompat: bool,
     dry_run: bool,
 ) -> int:
-    missing = [r for r in rows if r.igdb_id is None]
+    missing = [r for r in rows if not r.igdb_ids]
     if not missing:
-        print("All queried games already have an IGDB ID set.")
+        print("All queried games already have IGDB IDs set.")
         return 0
 
-    print(f"Found {len(missing)} game(s) missing an IGDB ID.\n")
+    print(f"Found {len(missing)} game(s) missing IGDB IDs.\n")
     updated = 0
     for idx, row in enumerate(missing, start=1):
         query = clean_game_title(row.name)
@@ -1089,7 +1356,10 @@ def run_interactive_resolve(
                     if cand.slug:
                         print(f"     https://www.igdb.com/games/{cand.slug}")
 
-            prompt = "  Choose 1-5, enter IGDB ID (e.g. id:12345), 'q:<new search>', or Enter to skip: "
+            prompt = (
+                "  Choose 1-5 (comma-separated for multiple, e.g. '1,4'), "
+                "IDs ('id:89828,206320'), 'q:<new search>', or Enter to skip: "
+            )
             try:
                 choice = input(prompt).strip()
             except EOFError:
@@ -1103,27 +1373,40 @@ def run_interactive_resolve(
                 query = choice[2:].strip()
                 continue
 
-            selected_id: int | None = None
+            selected_ids: list[int] = []
             if choice.lower().startswith("id:"):
-                raw_id = choice[3:].strip()
-                if raw_id.isdigit():
-                    selected_id = int(raw_id)
-            elif choice.isdigit():
-                num = int(choice)
-                if 1 <= num <= len(candidates):
-                    selected_id = candidates[num - 1].igdb_id
-                elif num > 5:
-                    selected_id = num
+                selected_ids = list(parse_igdb_ids(choice[3:]))
+            else:
+                parts = [p.strip() for p in choice.split(",") if p.strip()]
+                valid = True
+                for part in parts:
+                    if not part.isdigit():
+                        valid = False
+                        break
+                    num = int(part)
+                    if 1 <= num <= len(candidates):
+                        cid = candidates[num - 1].igdb_id
+                        if cid not in selected_ids:
+                            selected_ids.append(cid)
+                    elif num > 5:
+                        if num not in selected_ids:
+                            selected_ids.append(num)
+                    else:
+                        valid = False
+                        break
+                if not valid:
+                    selected_ids = []
 
-            if selected_id is None:
+            if not selected_ids:
                 print("  Invalid choice; try again.")
                 continue
 
+            ids_tuple = tuple(selected_ids)
             if dry_run:
-                print(f"  [dry-run] Would set IGDB ID = {selected_id}\n")
+                print(f"  [dry-run] Would set IGDB IDs = {format_igdb_ids(ids_tuple)}\n")
             else:
-                notion.update_page_properties(row.page_id, {"IGDB ID": {"number": selected_id}})
-                print(f"  Saved IGDB ID = {selected_id}\n")
+                notion.update_page_properties(row.page_id, {"IGDB IDs": _igdb_ids_prop(ids_tuple)})
+                print(f"  Saved IGDB IDs = {format_igdb_ids(ids_tuple)}\n")
             updated += 1
             break
 
@@ -1156,7 +1439,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--resolve",
         action="store_true",
-        help="Interactively search and save IGDB IDs for games missing one.",
+        help="Interactively search and save IGDB IDs for games missing them.",
+    )
+    parser.add_argument(
+        "--dump-candidates",
+        type=Path,
+        default=None,
+        help="Write IGDB candidates + related ports/remasters for rows missing IGDB IDs to JSON.",
+    )
+    parser.add_argument(
+        "--apply-ids",
+        type=Path,
+        default=None,
+        help="Apply a JSON mapping {page_id: [igdb_id, ...]} into Notion IGDB IDs.",
     )
     parser.add_argument(
         "--include-finished",
@@ -1236,7 +1531,7 @@ def main(argv: list[str] | None = None) -> int:
     if not notion_token:
         print("Error: NOTION_TOKEN is not set.", file=sys.stderr)
         return 2
-    if not args.skip_igdb and (not igdb_client_id or not igdb_client_secret):
+    if not args.skip_igdb and not args.apply_ids and (not igdb_client_id or not igdb_client_secret):
         print("Error: IGDB_CLIENT_ID and IGDB_CLIENT_SECRET must be set (or pass --skip-igdb).", file=sys.stderr)
         return 2
 
@@ -1244,6 +1539,9 @@ def main(argv: list[str] | None = None) -> int:
     include_backcompat = not args.strict_platforms
 
     notion = NotionClient(notion_token)
+    if args.apply_ids is not None:
+        return run_apply_ids(notion, args.apply_ids, dry_run=args.dry_run)
+
     if not data_source_id:
         data_source_id = notion.discover_data_source_id(database_id)
 
@@ -1251,6 +1549,17 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[{now_iso}] Loaded {len(rows)} game(s) from Notion.")
 
     igdb = IgdbClient(igdb_client_id, igdb_client_secret) if not args.skip_igdb else None
+    if args.dump_candidates is not None:
+        if igdb is None:
+            print("Error: --dump-candidates requires IGDB credentials.", file=sys.stderr)
+            return 2
+        return run_dump_candidates(
+            igdb,
+            rows,
+            args.dump_candidates,
+            include_backcompat=include_backcompat,
+        )
+
     if args.resolve:
         if igdb is None:
             print("Error: --resolve requires IGDB credentials.", file=sys.stderr)

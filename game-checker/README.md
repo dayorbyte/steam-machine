@@ -57,12 +57,16 @@ If HLTB returns a run-wide failure (`http_403` or `endpoint_discovery_failed`), 
 ## Useful flags
 
 - `--dry-run` / `-n` — preview without writing to Notion or the error log
-- `--resolve` — interactively pick and save `IGDB ID` for unmatched/ambiguous titles
+- `--dump-candidates FILE` — write IGDB candidates + linked ports/remasters for rows missing `IGDB IDs` to JSON (for AGY or manual review)
+- `--apply-ids FILE` — apply a `{page_id: [igdb_id, ...]}` JSON mapping into Notion's `IGDB IDs` text column
+- `--resolve` — interactively pick and save one or more comma-separated `IGDB IDs`
 - `--include-finished` — also process `Done` and `Abandoned` rows (skipped by default)
-- `--refresh-platforms` — re-check IGDB platforms even for rows that already have `IGDB ID`
+- `--refresh-platforms` — re-check IGDB platforms even for rows that already have `IGDB IDs`
 - `--refresh-length` — re-fetch HLTB `Length` even when already populated
 - `--strict-platforms` — disable PS4 → `PS5` and Switch 1 → `Switch`
 - `--skip-igdb` / `--skip-hltb` — run only one of the two data sources
+
+When IGDB cannot confidently match a game, `Error` is added to its `Platform` multi-select (and automatically removed once resolved).
 
 ## Revert / Uninstall
 
