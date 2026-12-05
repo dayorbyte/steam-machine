@@ -62,6 +62,7 @@ def _make_row(
     platforms: tuple[str, ...] = ("Switch",),
     length: float | None = None,
     igdb_ids: tuple[int, ...] = (),
+    igdb_manual: bool = False,
 ) -> cg.GameRow:
     return cg.GameRow(
         page_id="page-abc",
@@ -72,6 +73,7 @@ def _make_row(
         platforms=platforms,
         length=length,
         igdb_ids=igdb_ids,
+        igdb_manual=igdb_manual,
     )
 
 
@@ -320,6 +322,63 @@ class TestPlanGameUpdate(unittest.TestCase):
             {"multi_select": [{"name": "Web"}, {"name": "Error"}]},
         )
 
+    def test_manual_igdb_id_zero_skips_igdb_and_clears_error_tag(self) -> None:
+        igdb = FakeIgdbClient()
+        row = _make_row(
+            "Lion Killer",
+            platforms=("Web", "Error"),
+            length=5,
+            igdb_ids=(),
+            igdb_manual=True,
+        )
+        plan = cg.plan_game_update(row, igdb=igdb, hltb=None, now_iso=self.now)
+        self.assertEqual(igdb.calls, [])
+        self.assertEqual(plan.errors, ())
+        self.assertEqual(
+            plan.properties_patch["Platform"],
+            {"multi_select": [{"name": "Web"}]},
+        )
+
+    def test_parse_and_validate_agy_output_enforces_allowlist_and_confidence(self) -> None:
+        records = [
+            {
+                "page_id": "p1",
+                "candidates": [
+                    {
+                        "igdb_id": 89828,
+                        "related_editions": [{"igdb_id": 206320}],
+                    }
+                ],
+            },
+            {
+                "page_id": "p2",
+                "candidates": [{"igdb_id": 100, "related_editions": []}],
+            },
+        ]
+        agy_stdout = json.dumps(
+            {
+                "status": "SUCCESS",
+                "structured_output": {
+                    "resolutions": [
+                        {
+                            "page_id": "p1",
+                            "igdb_ids": [89828, 206320, 999999],  # 999999 hallucinated -> stripped
+                            "confidence": "high",
+                            "reason": "iOS + PC ports",
+                        },
+                        {
+                            "page_id": "p2",
+                            "igdb_ids": [100],
+                            "confidence": "low",  # low confidence -> ignored
+                            "reason": "uncertain",
+                        },
+                    ]
+                },
+            }
+        )
+        resolved = cg.parse_and_validate_agy_output(agy_stdout, records)
+        self.assertEqual(resolved, {"p1": ((89828, 206320), "iOS + PC ports")})
+
     def test_skips_hltb_when_length_already_present_or_not_out(self) -> None:
         igdb = FakeIgdbClient(games={100: {"id": 100, "name": "Test", "platforms": [130]}})
         hltb = FakeHltbClient()
@@ -422,6 +481,18 @@ class TestErrorLoggerAndNotionParser(unittest.TestCase):
         self.assertEqual(row.platforms, ("Mac",))
         self.assertEqual(row.length, 110.0)
         self.assertEqual(row.igdb_ids, (89828, 206320))
+        self.assertFalse(row.igdb_manual)
+
+        raw_manual = {
+            **raw,
+            "properties": {
+                **raw["properties"],
+                "IGDB IDs": {"rich_text": [{"plain_text": "0"}]},
+            },
+        }
+        manual_row = cg.parse_notion_game_page(raw_manual)
+        self.assertTrue(manual_row.igdb_manual)
+        self.assertEqual(manual_row.igdb_ids, ())
 
 
 if __name__ == "__main__":

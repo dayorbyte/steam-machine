@@ -38,7 +38,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 import unicodedata
@@ -63,6 +66,30 @@ HTTP_TIMEOUT_SECONDS = 20
 MAX_RETRIES = 4
 DEFAULT_HLTB_DELAY_SECONDS = 2.0
 IGDB_MIN_INTERVAL_SECONDS = 0.28  # <= 4 req/s
+DEFAULT_AGY_TIMEOUT_SECONDS = 120
+
+AGY_RESOLUTION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "resolutions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "page_id": {"type": "string"},
+                    "igdb_ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                    },
+                    "confidence": {"type": "string", "enum": ["high", "low"]},
+                    "reason": {"type": "string"},
+                },
+                "required": ["page_id", "igdb_ids", "confidence", "reason"],
+            },
+        }
+    },
+    "required": ["resolutions"],
+}
 
 FINISHED_STATUSES = ("Done", "Abandoned")
 NOTION_PLATFORM_ORDER = ("Web", "iOS", "Mac", "PS5", "Switch", "PC")
@@ -119,6 +146,7 @@ class GameRow:
     platforms: tuple[str, ...]
     length: float | None
     igdb_ids: tuple[int, ...]
+    igdb_manual: bool = False
     notes: str = ""
 
 
@@ -272,6 +300,16 @@ def map_igdb_platforms(platform_ids: list[int] | tuple[int, ...], *, include_bac
     table = IGDB_PLATFORM_MAP_BACKCOMPAT if include_backcompat else IGDB_PLATFORM_MAP_STRICT
     found = {table[pid] for pid in platform_ids if pid in table}
     return tuple(p for p in NOTION_PLATFORM_ORDER if p in found)
+
+
+def is_manual_igdb_ids(raw: str | int | float | None) -> bool:
+    """Return True if IGDB IDs is explicitly set to 0 (meaning manual / skip IGDB)."""
+    if raw is None:
+        return False
+    if isinstance(raw, (int, float)):
+        return int(raw) == 0
+    tokens = re.findall(r"\d+", str(raw))
+    return any(int(t) == 0 for t in tokens)
 
 
 def parse_igdb_ids(raw: str | int | float | None) -> tuple[int, ...]:
@@ -444,10 +482,12 @@ def parse_notion_game_page(page: dict[str, Any]) -> GameRow:
 
     igdb_ids_items = props.get("IGDB IDs", {}).get("rich_text", [])
     igdb_ids_text = "".join(item.get("plain_text", "") for item in igdb_ids_items).strip()
-    igdb_ids = parse_igdb_ids(igdb_ids_text)
-    if not igdb_ids:
+    igdb_manual = is_manual_igdb_ids(igdb_ids_text)
+    igdb_ids = () if igdb_manual else parse_igdb_ids(igdb_ids_text)
+    if not igdb_manual and not igdb_ids:
         raw_legacy_igdb = props.get("IGDB ID", {}).get("number")
-        igdb_ids = parse_igdb_ids(raw_legacy_igdb)
+        igdb_manual = is_manual_igdb_ids(raw_legacy_igdb)
+        igdb_ids = () if igdb_manual else parse_igdb_ids(raw_legacy_igdb)
 
     notes_items = props.get("Notes", {}).get("rich_text", [])
     notes = "".join(item.get("plain_text", "") for item in notes_items).strip()
@@ -461,6 +501,7 @@ def parse_notion_game_page(page: dict[str, Any]) -> GameRow:
         platforms=platforms,
         length=length,
         igdb_ids=igdb_ids,
+        igdb_manual=igdb_manual,
         notes=notes,
     )
 
@@ -1013,9 +1054,13 @@ def plan_game_update(
     errors: list[ErrorRecord] = []
     igdb_candidates: tuple[IgdbCandidate, ...] = ()
 
-    # --- 1. IGDB platforms (supports 1 or more comma-separated IGDB IDs) ---
-    should_check_igdb = igdb is not None and (not row.igdb_ids or refresh_platforms)
-    if should_check_igdb:
+    # --- 1. IGDB platforms (supports 1 or more comma-separated IGDB IDs; 0 = manual) ---
+    if row.igdb_manual:
+        if ERROR_PLATFORM in row.platforms:
+            cleaned_plats = merge_platforms(row.platforms, (), clear_error=True)
+            patch["Platform"] = {"multi_select": [{"name": p} for p in cleaned_plats]}
+            summary_parts.append(f"Platform -[{ERROR_PLATFORM}] (manual IGDB ID=0)")
+    elif igdb is not None and (not row.igdb_ids or refresh_platforms):
         assert igdb is not None
         try:
             matched_games: list[dict[str, Any]] = []
@@ -1202,6 +1247,194 @@ def plan_game_update(
     )
 
 
+def _build_candidate_record(
+    igdb: IgdbClient,
+    row: GameRow,
+    cands: list[IgdbCandidate] | tuple[IgdbCandidate, ...],
+    *,
+    include_backcompat: bool,
+) -> dict[str, Any]:
+    related_ids: list[int] = []
+    for c in cands[:3]:
+        raw = igdb._game_cache.get(c.igdb_id, {})
+        for rel_key in ("ports", "remakes", "remasters", "expanded_games"):
+            for rid in raw.get(rel_key) or []:
+                if isinstance(rid, int) and rid not in related_ids:
+                    related_ids.append(rid)
+    related_map = igdb.get_games_by_ids(related_ids) if related_ids else {}
+
+    cand_list = []
+    for c in cands:
+        raw = igdb._game_cache.get(c.igdb_id, {})
+        rel_summaries = []
+        for rel_key in ("ports", "remakes", "remasters", "expanded_games"):
+            for rid in raw.get(rel_key) or []:
+                if rid in related_map:
+                    rg = related_map[rid]
+                    rp = map_igdb_platforms(
+                        [int(p) for p in (rg.get("platforms") or []) if isinstance(p, int)],
+                        include_backcompat=include_backcompat,
+                    )
+                    if rp:
+                        rel_summaries.append(
+                            {
+                                "relation": rel_key,
+                                "igdb_id": rid,
+                                "name": rg.get("name"),
+                                "year": _igdb_release_year(rg),
+                                "platforms": list(rp),
+                            }
+                        )
+        cand_list.append(
+            {
+                "igdb_id": c.igdb_id,
+                "name": c.name,
+                "year": c.release_year,
+                "category": c.category,
+                "platforms": list(c.mapped_platforms),
+                "rating_count": c.rating_count,
+                "score": c.score,
+                "reasons": list(c.reasons),
+                "related_editions": rel_summaries,
+            }
+        )
+    return {
+        "page_id": row.page_id,
+        "name": row.name,
+        "clean_title": clean_game_title(row.name),
+        "status": row.status,
+        "own": row.own,
+        "notes": row.notes,
+        "current_platforms": list(row.platforms),
+        "current_igdb_ids": list(row.igdb_ids),
+        "candidates": cand_list,
+    }
+
+
+def _find_agy_binary() -> str | None:
+    env_bin = os.environ.get("AGY_BIN", "").strip()
+    if env_bin:
+        return env_bin if Path(env_bin).is_file() else shutil.which(env_bin)
+    found = shutil.which("agy")
+    if found:
+        return found
+    local_bin = Path.home() / ".local" / "bin" / "agy"
+    if local_bin.is_file():
+        return str(local_bin)
+    return None
+
+
+def parse_and_validate_agy_output(
+    stdout_text: str,
+    candidate_records: list[dict[str, Any]],
+) -> dict[str, tuple[tuple[int, ...], str]]:
+    """Parse agy --output-format json output and validate IDs against each row's allowlist.
+
+    Returns {page_id: (valid_igdb_ids_tuple, reason)} for high-confidence matches only.
+    """
+    envelope = json.loads(stdout_text)
+    structured = envelope.get("structured_output")
+    if structured is None:
+        resp_text = envelope.get("response") or ""
+        structured = json.loads(resp_text)
+    if not isinstance(structured, dict):
+        raise ValueError("agy output did not contain a JSON object")
+
+    allowlists: dict[str, set[int]] = {}
+    for rec in candidate_records:
+        allowed: set[int] = set()
+        for c in rec.get("candidates") or []:
+            if isinstance(c.get("igdb_id"), int):
+                allowed.add(c["igdb_id"])
+            for rel in c.get("related_editions") or []:
+                if isinstance(rel.get("igdb_id"), int):
+                    allowed.add(rel["igdb_id"])
+        allowlists[str(rec["page_id"])] = allowed
+
+    resolved: dict[str, tuple[tuple[int, ...], str]] = {}
+    for item in structured.get("resolutions") or []:
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("page_id") or "")
+        if pid not in allowlists:
+            continue
+        if item.get("confidence") != "high":
+            continue
+        raw_ids = item.get("igdb_ids") or []
+        valid_ids: list[int] = []
+        for x in raw_ids:
+            if isinstance(x, int) and x in allowlists[pid] and x not in valid_ids:
+                valid_ids.append(x)
+        if valid_ids:
+            resolved[pid] = (tuple(valid_ids), str(item.get("reason") or ""))
+    return resolved
+
+
+def resolve_ambiguous_with_agy(
+    candidate_records: list[dict[str, Any]],
+    *,
+    agy_model: str | None = None,
+    timeout_seconds: int = DEFAULT_AGY_TIMEOUT_SECONDS,
+) -> dict[str, tuple[tuple[int, ...], str]]:
+    """Invoke headless `agy -p` in /tmp with --json-schema to resolve ambiguous IGDB IDs."""
+    agy_bin = _find_agy_binary()
+    if not agy_bin:
+        raise ApiError("agy binary not found (set AGY_BIN or pass --no-agy)")
+
+    prompt = (
+        "You are matching a user's Notion video game watchlist entries to IGDB game IDs.\n"
+        "For each entry in the JSON array below, pick the exact IGDB ID(s) from its "
+        "`candidates` or `related_editions` that represent the game the user wants to play "
+        "on their modern platforms (Web, iOS, Mac, PS5, Switch/Switch 2, PC).\n"
+        "Rules:\n"
+        "- Only return IDs that explicitly appear in that entry's `candidates` or `related_editions`.\n"
+        "- Include multiple IDs when a game's modern ports/remasters/Director's Cut are split across "
+        "separate IGDB entries (e.g., an iOS port + a PC port, or base game + Director's Cut on PC).\n"
+        "- Prefer modern ports/remasters that actually run on the user's platforms over retro-only "
+        "originals with empty platforms, and avoid Deluxe/Collector's editions unless the user asked for one.\n"
+        "- If none of the candidates clearly match the game, set confidence='low' and igdb_ids=[].\n"
+        "- Do not use any tools; decide solely from the JSON below.\n\n"
+        f"{json.dumps(candidate_records, ensure_ascii=False)}"
+    )
+
+    cmd = [
+        agy_bin,
+        "-p",
+        prompt,
+        "--output-format",
+        "json",
+        "--disable-slash-commands",
+        "--sandbox",
+        "--print-timeout",
+        f"{int(timeout_seconds)}s",
+        "--json-schema",
+        json.dumps(AGY_RESOLUTION_SCHEMA, separators=(",", ":")),
+    ]
+    if agy_model:
+        cmd.extend(["--model", agy_model])
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=tempfile.gettempdir(),
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds + 30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ApiError(f"Failed to run agy: {exc}") from exc
+
+    if proc.returncode != 0:
+        err_snippet = (proc.stderr or proc.stdout or "").strip()[:400]
+        raise ApiError(f"agy exited with code {proc.returncode}: {err_snippet}")
+
+    try:
+        return parse_and_validate_agy_output(proc.stdout, candidate_records)
+    except (ValueError, KeyError) as exc:
+        raise ApiError(f"Could not parse agy JSON output: {exc}") from exc
+
+
 def run_dump_candidates(
     igdb: IgdbClient,
     rows: list[GameRow],
@@ -1211,7 +1444,9 @@ def run_dump_candidates(
     only_missing: bool = True,
 ) -> int:
     """Dump IGDB candidates (including linked ports/remakes/remasters) to JSON for AGY review."""
-    targets = [r for r in rows if (not r.igdb_ids if only_missing else True)]
+    targets = [
+        r for r in rows if not r.igdb_manual and (not r.igdb_ids if only_missing else True)
+    ]
     entries: list[dict[str, Any]] = []
     for row in targets:
         clean = clean_game_title(row.name)
@@ -1222,62 +1457,8 @@ def run_dump_candidates(
             include_backcompat=include_backcompat,
             limit=5,
         )
-        related_ids: list[int] = []
-        for c in cands[:3]:
-            raw = igdb._game_cache.get(c.igdb_id, {})
-            for rel_key in ("ports", "remakes", "remasters", "expanded_games"):
-                for rid in raw.get(rel_key) or []:
-                    if isinstance(rid, int) and rid not in related_ids:
-                        related_ids.append(rid)
-        related_map = igdb.get_games_by_ids(related_ids) if related_ids else {}
-
-        cand_list = []
-        for c in cands:
-            raw = igdb._game_cache.get(c.igdb_id, {})
-            rel_summaries = []
-            for rel_key in ("ports", "remakes", "remasters", "expanded_games"):
-                for rid in raw.get(rel_key) or []:
-                    if rid in related_map:
-                        rg = related_map[rid]
-                        rp = map_igdb_platforms(
-                            [int(p) for p in (rg.get("platforms") or []) if isinstance(p, int)],
-                            include_backcompat=include_backcompat,
-                        )
-                        if rp:
-                            rel_summaries.append(
-                                {
-                                    "relation": rel_key,
-                                    "igdb_id": rid,
-                                    "name": rg.get("name"),
-                                    "year": _igdb_release_year(rg),
-                                    "platforms": list(rp),
-                                }
-                            )
-            cand_list.append(
-                {
-                    "igdb_id": c.igdb_id,
-                    "name": c.name,
-                    "year": c.release_year,
-                    "category": c.category,
-                    "platforms": list(c.mapped_platforms),
-                    "rating_count": c.rating_count,
-                    "score": c.score,
-                    "reasons": list(c.reasons),
-                    "related_editions": rel_summaries,
-                }
-            )
         entries.append(
-            {
-                "page_id": row.page_id,
-                "name": row.name,
-                "clean_title": clean,
-                "status": row.status,
-                "own": row.own,
-                "notes": row.notes,
-                "current_platforms": list(row.platforms),
-                "current_igdb_ids": list(row.igdb_ids),
-                "candidates": cand_list,
-            }
+            _build_candidate_record(igdb, row, cands, include_backcompat=include_backcompat)
         )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1323,7 +1504,7 @@ def run_interactive_resolve(
     include_backcompat: bool,
     dry_run: bool,
 ) -> int:
-    missing = [r for r in rows if not r.igdb_ids]
+    missing = [r for r in rows if not r.igdb_ids and not r.igdb_manual]
     if not missing:
         print("All queried games already have IGDB IDs set.")
         return 0
@@ -1495,6 +1676,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Polite delay in seconds between HLTB requests (default: {DEFAULT_HLTB_DELAY_SECONDS}).",
     )
     parser.add_argument(
+        "--no-agy",
+        action="store_true",
+        help="Disable automatic headless `agy` resolution for ambiguous IGDB matches.",
+    )
+    parser.add_argument(
+        "--agy-model",
+        type=str,
+        default=None,
+        help="Optional model name passed to `agy --model` when resolving ambiguous IGDB matches.",
+    )
+    parser.add_argument(
         "--verbose",
         "-v",
         action="store_true",
@@ -1574,14 +1766,17 @@ def main(argv: list[str] | None = None) -> int:
 
     hltb = HltbClient(delay_seconds=hltb_delay) if not args.skip_hltb else None
     error_logger = ErrorLogger(error_log_path)
+    use_agy = (
+        not args.no_agy
+        and os.environ.get("USE_AGY_RESOLVE", "1").strip().lower() not in ("0", "false", "no")
+    )
+    agy_model = args.agy_model or os.environ.get("AGY_MODEL", "").strip() or None
 
-    updated = 0
-    unchanged = 0
-    all_errors: list[ErrorRecord] = []
+    # Pass 1: plan updates for every row
+    plans: list[GamePlan] = []
     hltb_fatal_logged = False
 
     for row in rows:
-        # Avoid repeating the same run-wide HLTB fatal error on every remaining row
         active_hltb = None if hltb_fatal_logged else hltb
         plan = plan_game_update(
             row,
@@ -1593,10 +1788,100 @@ def main(argv: list[str] | None = None) -> int:
             refresh_length=args.refresh_length,
             check_unreleased_length=args.check_unreleased_length,
         )
-
         for err in plan.errors:
             if err.source == "hltb" and err.details.get("fatal_for_run"):
                 hltb_fatal_logged = True
+        plans.append(plan)
+
+    # Pass 2: if any rows had ambiguous IGDB candidates, batch-resolve them with headless `agy`
+    all_errors: list[ErrorRecord] = []
+    ambiguous_indices = [
+        idx
+        for idx, p in enumerate(plans)
+        if igdb is not None
+        and not p.row.igdb_ids
+        and not p.row.igdb_manual
+        and p.igdb_candidates
+        and any(e.source == "igdb" and e.error_type == "ambiguous_match" for e in p.errors)
+    ]
+    if use_agy and igdb is not None and ambiguous_indices:
+        candidate_records = [
+            _build_candidate_record(
+                igdb,
+                plans[idx].row,
+                plans[idx].igdb_candidates,
+                include_backcompat=include_backcompat,
+            )
+            for idx in ambiguous_indices
+        ]
+        print(f"Invoking headless agy to resolve {len(candidate_records)} ambiguous IGDB match(es)...")
+        try:
+            agy_resolved = resolve_ambiguous_with_agy(candidate_records, agy_model=agy_model)
+        except ApiError as exc:
+            agy_err = ErrorRecord(
+                timestamp=now_iso,
+                source="agy",
+                error_type="agy_failed",
+                game_name=f"batch({len(candidate_records)})",
+                page_id="",
+                notion_url="",
+                message=str(exc),
+            )
+            all_errors.append(agy_err)
+            print(f"  [ERROR:agy/agy_failed] {exc}", file=sys.stderr)
+            agy_resolved = {}
+
+        for idx in ambiguous_indices:
+            orig_plan = plans[idx]
+            pid = orig_plan.row.page_id
+            if pid not in agy_resolved:
+                continue
+            resolved_ids, agy_reason = agy_resolved[pid]
+            fetched = igdb.get_games_by_ids(resolved_ids)
+            raw_pids: list[int] = []
+            for gid in resolved_ids:
+                g = fetched.get(gid)
+                if g:
+                    for p_id in g.get("platforms") or []:
+                        if isinstance(p_id, int) and p_id not in raw_pids:
+                            raw_pids.append(p_id)
+            discovered = map_igdb_platforms(raw_pids, include_backcompat=include_backcompat)
+            merged = merge_platforms(orig_plan.row.platforms, discovered, clear_error=True)
+
+            new_patch = dict(orig_plan.properties_patch)
+            new_patch["IGDB IDs"] = _igdb_ids_prop(resolved_ids)
+            new_parts = [
+                part for part in orig_plan.summary_parts if not part.startswith("Platform +[Error]")
+            ]
+            new_parts.insert(0, f"IGDB IDs={format_igdb_ids(resolved_ids)} (agy: {agy_reason})")
+            if set(merged) != set(orig_plan.row.platforms):
+                added = [p for p in merged if p not in orig_plan.row.platforms]
+                removed = [p for p in orig_plan.row.platforms if p not in merged]
+                new_patch["Platform"] = {"multi_select": [{"name": p} for p in merged]}
+                if added:
+                    new_parts.append(f"Platform +[{', '.join(added)}]")
+                if removed:
+                    new_parts.append(f"Platform -[{', '.join(removed)}]")
+            else:
+                new_patch.pop("Platform", None)
+
+            remaining_errors = tuple(
+                e for e in orig_plan.errors if not (e.source == "igdb" and e.error_type == "ambiguous_match")
+            )
+            plans[idx] = GamePlan(
+                row=orig_plan.row,
+                clean_title=orig_plan.clean_title,
+                properties_patch=new_patch,
+                summary_parts=tuple(new_parts),
+                errors=remaining_errors,
+            )
+
+    # Pass 3: apply patches and log errors
+    updated = 0
+    unchanged = 0
+    for plan in plans:
+        row = plan.row
+        for err in plan.errors:
             all_errors.append(err)
             print(f"  [ERROR:{err.source}/{err.error_type}] {row.name}: {err.message}", file=sys.stderr)
 

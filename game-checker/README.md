@@ -65,8 +65,9 @@ If HLTB returns a run-wide failure (`http_403` or `endpoint_discovery_failed`), 
 - `--refresh-length` — re-fetch HLTB `Length` even when already populated
 - `--strict-platforms` — disable PS4 → `PS5` and Switch 1 → `Switch`
 - `--skip-igdb` / `--skip-hltb` — run only one of the two data sources
+- `--no-agy` / `--agy-model MODEL` — disable or override the model for automatic headless `agy` resolution of ambiguous IGDB matches
 
-When IGDB cannot confidently match a game, `Error` is added to its `Platform` multi-select (and automatically removed once resolved).
+When IGDB returns ambiguous candidates for a game without `IGDB IDs`, `check_games.py` batches them into a single sandboxed `agy -p --json-schema` call (running in `/tmp` with no workspace rules loaded and validating returned IDs against the IGDB candidate allowlist). If IGDB still has no match, `Error` is added to `Platform` (automatically removed once resolved). Set **`IGDB IDs` to `0`** to mark a game as manual (skips IGDB and clears `Error`).
 
 ## Revert / Uninstall
 

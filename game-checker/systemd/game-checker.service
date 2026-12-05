@@ -4,6 +4,7 @@ Documentation=file://%h/steam-machine/game-checker/README.md
 
 [Service]
 Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=%h/.config/game-checker/env
 ExecStart=/usr/bin/python3 %h/steam-machine/game-checker/check_games.py
 NoNewPrivileges=true
