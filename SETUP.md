@@ -100,6 +100,58 @@ PROTON_FORCE_LARGE_ADDRESS_AWARE=1 WINEDLLOVERRIDES="d3d9=n,b" SDL_GAMECONTROLLE
   - **Note on SteamOS updates:** `/etc` is an overlay on persistent `/var`, so this edit normally survives SteamOS updates, though a major OS reset or image re-flash may revert it.
   - **Revert:** Change those three lines back to `disable-publishing=yes`, `disable-user-service-publishing=yes`, and `publish-addresses=no` in `/etc/avahi/avahi-daemon.conf`, then run `sudo systemctl restart avahi-daemon`.
 
+### Hardened Key-Only SSH (Mac -> Steam Machine File Copy)
+- **Purpose:** Copy files from Mac to the Steam Machine over home Wi-Fi (`rsync` / `scp` / `sftp`) without opening any listening ports on the Mac and without exposing `deck`'s local password over the network.
+- **Setup steps:**
+  1. **On the Mac** — generate a dedicated SSH key pair for this machine:
+     ```bash
+     ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_steam_machine -C "mac-to-steam-machine"
+     cat ~/.ssh/id_ed25519_steam_machine.pub
+     ```
+  2. **On the Steam Machine** — install the public key into `/home/deck/.ssh/authorized_keys`:
+     ```bash
+     mkdir -p ~/.ssh && chmod 700 ~/.ssh
+     nano ~/.ssh/authorized_keys   # paste the single .pub line from step 1
+     chmod 600 ~/.ssh/authorized_keys
+     ```
+     - *(Optional — file-copy only, no shell)*: Prefix the key line in `~/.ssh/authorized_keys` with `restrict,command="internal-sftp" ` so the key can only transfer files via `sftp` and cannot open a shell.
+  3. **On the Steam Machine** — disable password authentication **before** starting `sshd`, by creating `/etc/ssh/sshd_config.d/99-hardened.conf`:
+     ```bash
+     sudo mkdir -p /etc/ssh/sshd_config.d
+     sudo tee /etc/ssh/sshd_config.d/99-hardened.conf >/dev/null <<'EOF'
+     PasswordAuthentication no
+     KbdInteractiveAuthentication no
+     PubkeyAuthentication yes
+     PermitRootLogin no
+     AllowUsers deck
+     EOF
+     ```
+     - Verify the effective config before starting:
+       ```bash
+       sudo sshd -t
+       sudo sshd -T | grep -E '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication|permitrootlogin|allowusers) '
+       ```
+       *(Confirm `passwordauthentication no`, `kbdinteractiveauthentication no`, `permitrootlogin no`, and `pubkeyauthentication yes`.)*
+  4. **On the Steam Machine** — enable and start `sshd` (or use `start` without `enable` if you only want it running on demand):
+     ```bash
+     sudo systemctl enable --now sshd
+     ```
+     - If `firewalld` blocks port 22, allow SSH in the active zone:
+       ```bash
+       sudo firewall-cmd --permanent --add-service=ssh && sudo firewall-cmd --reload
+       ```
+  5. **On the Mac** — copy files over LAN (`rsync` or `scp`, or `sftp` if using `internal-sftp`):
+     ```bash
+     rsync -avz -e "ssh -i ~/.ssh/id_ed25519_steam_machine" ./local-file deck@192.168.4.50:~/Downloads/
+     ```
+- **Note on SteamOS updates:** `/etc/ssh/sshd_config.d/99-hardened.conf` lives in the persistent `/etc` overlay and normally survives SteamOS updates, while `~/.ssh/authorized_keys` lives in `/home/deck`. A major OS image re-flash may require re-creating the `/etc` drop-in and re-enabling `sshd`.
+- **Revert:**
+  ```bash
+  sudo systemctl disable --now sshd
+  sudo rm -f /etc/ssh/sshd_config.d/99-hardened.conf
+  rm -f ~/.ssh/authorized_keys
+  ```
+
 ---
 
 ## Smart Home Services
