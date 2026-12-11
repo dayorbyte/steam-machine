@@ -10,6 +10,19 @@ This file records setup steps, hardware workarounds, mods, and user-space config
 
 ---
 
+## SteamOS `/etc` Persistence (Atomic Updates)
+- **Important:** When SteamOS applies an A/B atomic OS update, **all changes under `/etc` are wiped** (backed up to `/var/lib/steamos-atomupd/etc_backup`) except paths listed in `/usr/lib/rauc/atomic-update-keep.conf` and drop-ins under `/etc/atomic-update.conf.d/*.conf`.
+- **Rule for this machine:** Any custom or modified `/etc` file **must** be added to `/etc/atomic-update.conf.d/steam-machine.conf` so it survives future SteamOS updates. (`/etc/atomic-update.conf.d/*.conf` itself is preserved by default in `/usr/lib/rauc/atomic-update-keep.conf`.)
+- **Current `/etc/atomic-update.conf.d/steam-machine.conf`:**
+  ```text
+  /etc/ssh/sshd_config.d/99-hardened.conf
+  /etc/udev/rules.d/60-input-sofle-no-joystick.rules
+  /etc/avahi/avahi-daemon.conf
+  ```
+- **Revert:** `sudo rm -f /etc/atomic-update.conf.d/steam-machine.conf` (removing entries stops them from being preserved across future SteamOS updates).
+
+---
+
 ## Hardware & Input Workarounds
 
 ### JosefAdamcik Sofle Keyboard (Phantom Joystick Input in Proton/SDL)
@@ -21,7 +34,7 @@ This file records setup steps, hardware workarounds, mods, and user-space config
   ```
   - Named `60-input-sofle-no-joystick.rules` so it runs immediately after `/usr/lib/udev/rules.d/60-input-id.rules` and before `60-persistent-input.rules`, `70-joystick.rules`, and `70-uaccess.rules`, clearing `ID_INPUT_JOYSTICK` and removing the `-event-joystick` symlink without affecting keyboard (`event-kbd`) or mouse (`event-mouse`) interfaces.
   - Applied live via `sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=input --action=change && sudo udevadm settle`.
-  - **Note on SteamOS updates:** `/etc` normally persists across SteamOS updates, though major OS image resets can occasionally clear custom files in `/etc/udev/rules.d/`.
+  - **Note on SteamOS updates:** Preserved across SteamOS A/B updates via `/etc/atomic-update.conf.d/steam-machine.conf` (without that entry, `/etc/udev/rules.d/` is wiped on OS updates).
   - **Revert:** `sudo rm /etc/udev/rules.d/60-input-sofle-no-joystick.rules && sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=input --action=change`.
 - **Per-game fallback (redundant while the udev rule is active, harmless to keep):**
   ```bash
@@ -97,7 +110,7 @@ PROTON_FORCE_LARGE_ADDRESS_AWARE=1 WINEDLLOVERRIDES="d3d9=n,b" SDL_GAMECONTROLLE
     publish-addresses=yes
     ```
   - Applied live via `sudo systemctl restart avahi-daemon` (followed by restarting Sunshine).
-  - **Note on SteamOS updates:** `/etc` is an overlay on persistent `/var`, so this edit normally survives SteamOS updates, though a major OS reset or image re-flash may revert it.
+  - **Note on SteamOS updates:** Preserved across SteamOS A/B updates via `/etc/atomic-update.conf.d/steam-machine.conf` (without that entry, `/etc/avahi/avahi-daemon.conf` reverts to defaults on OS updates).
   - **Revert:** Change those three lines back to `disable-publishing=yes`, `disable-user-service-publishing=yes`, and `publish-addresses=no` in `/etc/avahi/avahi-daemon.conf`, then run `sudo systemctl restart avahi-daemon`.
 
 ### Hardened Key-Only SSH (Mac -> Steam Machine File Copy)
@@ -129,7 +142,7 @@ PROTON_FORCE_LARGE_ADDRESS_AWARE=1 WINEDLLOVERRIDES="d3d9=n,b" SDL_GAMECONTROLLE
      - Verify the effective config before starting:
        ```bash
        sudo sshd -t
-       sudo sshd -T | grep -E '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication|permitrootlogin|allowusers) '
+       sudo sshd -T | grep -Ei '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication|permitrootlogin|allowusers) '
        ```
        *(Confirm `passwordauthentication no`, `kbdinteractiveauthentication no`, `permitrootlogin no`, and `pubkeyauthentication yes`.)*
   4. **On the Steam Machine** — enable and start `sshd` (or use `start` without `enable` if you only want it running on demand):
@@ -144,7 +157,7 @@ PROTON_FORCE_LARGE_ADDRESS_AWARE=1 WINEDLLOVERRIDES="d3d9=n,b" SDL_GAMECONTROLLE
      ```bash
      rsync -avz -e "ssh -i ~/.ssh/id_ed25519_steam_machine" ./local-file deck@192.168.4.50:~/Downloads/
      ```
-- **Note on SteamOS updates:** `/etc/ssh/sshd_config.d/99-hardened.conf` lives in the persistent `/etc` overlay and normally survives SteamOS updates, while `~/.ssh/authorized_keys` lives in `/home/deck`. A major OS image re-flash may require re-creating the `/etc` drop-in and re-enabling `sshd`.
+- **Note on SteamOS updates:** SteamOS preserves `sshd.service` (enabled) and `/etc/ssh/*_key*` by default, **not** `/etc/ssh/sshd_config.d/*`. `/etc/ssh/sshd_config.d/99-hardened.conf` is explicitly listed in `/etc/atomic-update.conf.d/steam-machine.conf` so it survives A/B updates instead of falling back to password auth. (`~/.ssh/authorized_keys` lives in `/home/deck` and always persists.)
 - **Revert:**
   ```bash
   sudo systemctl disable --now sshd
