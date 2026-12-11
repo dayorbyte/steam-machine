@@ -12,12 +12,18 @@ This file records setup steps, hardware workarounds, mods, and user-space config
 
 ## SteamOS `/etc` Persistence (Atomic Updates)
 - **Important:** When SteamOS applies an A/B atomic OS update, **all changes under `/etc` are wiped** (backed up to `/var/lib/steamos-atomupd/etc_backup`) except paths listed in `/usr/lib/rauc/atomic-update-keep.conf` and drop-ins under `/etc/atomic-update.conf.d/*.conf`.
-- **Rule for this machine:** Any custom or modified `/etc` file **must** be added to `/etc/atomic-update.conf.d/steam-machine.conf` so it survives future SteamOS updates. (`/etc/atomic-update.conf.d/*.conf` itself is preserved by default in `/usr/lib/rauc/atomic-update-keep.conf`.)
-- **Current `/etc/atomic-update.conf.d/steam-machine.conf`:**
-  ```text
-  /etc/ssh/sshd_config.d/99-hardened.conf
-  /etc/udev/rules.d/60-input-sofle-no-joystick.rules
-  /etc/avahi/avahi-daemon.conf
+- **Canonical copies in this repo (`etc/`):** All custom `/etc` files live under `etc/` in this repo, mirroring their target paths under `/etc/`:
+  - `etc/atomic-update.conf.d/steam-machine.conf` -> `/etc/atomic-update.conf.d/steam-machine.conf`
+  - `etc/ssh/sshd_config.d/99-hardened.conf` -> `/etc/ssh/sshd_config.d/99-hardened.conf`
+  - `etc/udev/rules.d/60-input-sofle-no-joystick.rules` -> `/etc/udev/rules.d/60-input-sofle-no-joystick.rules`
+  - `etc/avahi/avahi-daemon.conf` -> `/etc/avahi/avahi-daemon.conf`
+- **Rule for this machine:** Whenever you add or modify any `/etc` file, keep its canonical copy under `etc/` in this repo **and** list its target path in `etc/atomic-update.conf.d/steam-machine.conf` so it survives future SteamOS updates. (`/etc/atomic-update.conf.d/*.conf` itself is preserved by default in `/usr/lib/rauc/atomic-update-keep.conf`.)
+- **Install / restore all `/etc` files deterministically:**
+  ```bash
+  sudo cp -r ~/steam-machine/etc/. /etc/
+  sudo sshd -t && sudo systemctl restart sshd
+  sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=input --action=change && sudo udevadm settle
+  sudo systemctl restart avahi-daemon
   ```
 - **Revert:** `sudo rm -f /etc/atomic-update.conf.d/steam-machine.conf` (removing entries stops them from being preserved across future SteamOS updates).
 
@@ -28,9 +34,9 @@ This file records setup steps, hardware workarounds, mods, and user-space config
 ### JosefAdamcik Sofle Keyboard (Phantom Joystick Input in Proton/SDL)
 - **Device:** JosefAdamcik Sofle QMK split keyboard (`idVendor=fc32`, `idProduct=0287`)
 - **Issue:** Exposes a `JosefAdamcik Sofle System Control` interface (`event18`, previously symlinked as `usb-JosefAdamcik_Sofle-if01-event-joystick`) tagged by `udev` with `ID_INPUT_JOYSTICK=1`. Proton/Wine/SDL games can misread this as a controller with stuck directional input (e.g., constant up/down menu scrolling).
-- **Global fix (applied):** Created `/etc/udev/rules.d/60-input-sofle-no-joystick.rules`:
-  ```text
-  SUBSYSTEM=="input", ATTRS{idVendor}=="fc32", ATTRS{idProduct}=="0287", ENV{ID_INPUT_JOYSTICK}=""
+- **Global fix (applied):** Copied `etc/udev/rules.d/60-input-sofle-no-joystick.rules` to `/etc/udev/rules.d/60-input-sofle-no-joystick.rules`:
+  ```bash
+  sudo install -o root -g root -m 644 ~/steam-machine/etc/udev/rules.d/60-input-sofle-no-joystick.rules /etc/udev/rules.d/60-input-sofle-no-joystick.rules
   ```
   - Named `60-input-sofle-no-joystick.rules` so it runs immediately after `/usr/lib/udev/rules.d/60-input-id.rules` and before `60-persistent-input.rules`, `70-joystick.rules`, and `70-uaccess.rules`, clearing `ID_INPUT_JOYSTICK` and removing the `-event-joystick` symlink without affecting keyboard (`event-kbd`) or mouse (`event-mouse`) interfaces.
   - Applied live via `sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=input --action=change && sudo udevadm settle`.
@@ -103,11 +109,9 @@ PROTON_FORCE_LARGE_ADDRESS_AWARE=1 WINEDLLOVERRIDES="d3d9=n,b" SDL_GAMECONTROLLE
   - *Note:* Flatpak ships with `devices=all`, `wayland`, `pulseaudio`, `xdg-run/pipewire-0`, and `org.freedesktop.Flatpak=talk` enabled by default. To launch host apps like Steam Big Picture from Sunshine's Applications list, use `flatpak-spawn --host steam steam://open/bigpicture`.
 - **Avahi / mDNS Auto-Discovery Fix (`/etc/avahi/avahi-daemon.conf`):**
   - **Issue:** SteamOS ships `/etc/avahi/avahi-daemon.conf` with publishing disabled, causing Sunshine to log `Error: avahi::entry_group_new() failed: Not permitted` and preventing Moonlight from auto-discovering the host over Wi-Fi.
-  - **Change applied:** Updated `[publish]` in `/etc/avahi/avahi-daemon.conf`:
-    ```ini
-    disable-publishing=no
-    disable-user-service-publishing=no
-    publish-addresses=yes
+  - **Change applied:** Copied `etc/avahi/avahi-daemon.conf` (which enables `[publish]` with `disable-publishing=no`, `disable-user-service-publishing=no`, `publish-addresses=yes`) to `/etc/avahi/avahi-daemon.conf`:
+    ```bash
+    sudo install -o root -g root -m 644 ~/steam-machine/etc/avahi/avahi-daemon.conf /etc/avahi/avahi-daemon.conf
     ```
   - Applied live via `sudo systemctl restart avahi-daemon` (followed by restarting Sunshine).
   - **Note on SteamOS updates:** Preserved across SteamOS A/B updates via `/etc/atomic-update.conf.d/steam-machine.conf` (without that entry, `/etc/avahi/avahi-daemon.conf` reverts to defaults on OS updates).
@@ -128,16 +132,9 @@ PROTON_FORCE_LARGE_ADDRESS_AWARE=1 WINEDLLOVERRIDES="d3d9=n,b" SDL_GAMECONTROLLE
      chmod 600 ~/.ssh/authorized_keys
      ```
      - *(Optional — file-copy only, no shell)*: Prefix the key line in `~/.ssh/authorized_keys` with `restrict,command="internal-sftp" ` so the key can only transfer files via `sftp` and cannot open a shell.
-  3. **On the Steam Machine** — disable password authentication **before** starting `sshd`, by creating `/etc/ssh/sshd_config.d/99-hardened.conf`:
+  3. **On the Steam Machine** — disable password authentication **before** starting `sshd`, by copying `etc/ssh/sshd_config.d/99-hardened.conf` to `/etc/ssh/sshd_config.d/99-hardened.conf`:
      ```bash
-     sudo mkdir -p /etc/ssh/sshd_config.d
-     sudo tee /etc/ssh/sshd_config.d/99-hardened.conf >/dev/null <<'EOF'
-     PasswordAuthentication no
-     KbdInteractiveAuthentication no
-     PubkeyAuthentication yes
-     PermitRootLogin no
-     AllowUsers deck
-     EOF
+     sudo install -D -o root -g root -m 644 ~/steam-machine/etc/ssh/sshd_config.d/99-hardened.conf /etc/ssh/sshd_config.d/99-hardened.conf
      ```
      - Verify the effective config before starting:
        ```bash

@@ -1,0 +1,1 @@
+SUBSYSTEM=="input", ATTRS{idVendor}=="fc32", ATTRS{idProduct}=="0287", ENV{ID_INPUT_JOYSTICK}=""
