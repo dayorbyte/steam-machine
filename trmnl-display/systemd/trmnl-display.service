@@ -1,0 +1,9 @@
+[Unit]
+Description=Run TRMNL display update script
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/trmnl-display
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env bash %h/trmnl-display/scripts/run.sh
+NoNewPrivileges=true

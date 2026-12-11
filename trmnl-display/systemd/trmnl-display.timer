@@ -1,0 +1,11 @@
+[Unit]
+Description=Run TRMNL display script every 15 minutes
+
+[Timer]
+OnBootSec=2min
+OnCalendar=*:0/15
+Persistent=true
+Unit=trmnl-display.service
+
+[Install]
+WantedBy=timers.target

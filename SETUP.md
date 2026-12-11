@@ -280,6 +280,24 @@ PROTON_FORCE_LARGE_ADDRESS_AWARE=1 WINEDLLOVERRIDES="d3d9=n,b" SDL_GAMECONTROLLE
   rm -rf ~/.config/game-checker ~/.local/state/game-checker
   ```
 
+### TRMNL Display Updater (`trmnl-display`)
+- **Purpose:** Runs `/home/deck/trmnl-display/scripts/run.sh` every 15 minutes (`:00`, `:15`, `:30`, `:45`, plus 2 minutes after boot) as a user-space `systemd --user` timer so it continues running in both **Gaming Mode** and **Desktop Mode** (via `loginctl enable-linger deck` and `homeassistant-inhibit-sleep.service`).
+- **Target script:** `/home/deck/trmnl-display/scripts/run.sh` (executed with `WorkingDirectory=/home/deck/trmnl-display` and `PATH` including `/home/deck/.local/bin`).
+- **Repo files:**
+  - `/home/deck/steam-machine/trmnl-display/systemd/trmnl-display.service`
+  - `/home/deck/steam-machine/trmnl-display/systemd/trmnl-display.timer` (`OnCalendar=*:0/15`, `OnBootSec=2min`, `Persistent=true`)
+  - `/home/deck/steam-machine/trmnl-display/install.sh`
+- **Install / day-to-day commands (on Steam Machine after `git pull`):**
+  - Install & enable timer: `bash ~/steam-machine/trmnl-display/install.sh`
+  - Trigger manual run: `systemctl --user start trmnl-display.service`
+  - Check status/logs: `systemctl --user list-timers trmnl-display.timer` / `journalctl --user -u trmnl-display.service -n 50 --no-pager`
+- **Revert / Uninstall:**
+  ```bash
+  systemctl --user disable --now trmnl-display.timer
+  rm -f ~/.config/systemd/user/trmnl-display.service ~/.config/systemd/user/trmnl-display.timer
+  systemctl --user daemon-reload
+  ```
+
 
 
 
