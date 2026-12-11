@@ -103,6 +103,7 @@ PROTON_FORCE_LARGE_ADDRESS_AWARE=1 WINEDLLOVERRIDES="d3d9=n,b" SDL_GAMECONTROLLE
 ### Sunshine (Moonlight Game Streaming Host)
 - **Install method:** System Flatpak (`dev.lizardbyte.app.Sunshine`, version `2026.914.233613`)
 - **Launch command:** `flatpak run dev.lizardbyte.app.Sunshine`
+- **Desktop Mode autostart:** `/home/deck/.config/autostart/dev.lizardbyte.app.Sunshine.desktop` (`OnlyShowIn=KDE;`, runs `/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=sunshine.sh dev.lizardbyte.app.Sunshine` automatically when entering Desktop Mode; survives SteamOS updates in `/home/deck`). Revert: `rm -f /home/deck/.config/autostart/dev.lizardbyte.app.Sunshine.desktop`.
 - **Web UI:** `https://localhost:47990`
 - **Config & log directory:** `/home/deck/.var/app/dev.lizardbyte.app.Sunshine/config/sunshine/` (`sunshine.conf`, `apps.json`, `sunshine.log`)
 - **Capture & encoding (verified in Desktop Mode):** Wayland/PipeWire DMA-BUF capture with Vulkan hardware encoding (`h264_vulkan`, `hevc_vulkan`, `av1_vulkan` on `RADV NAVI33`).
